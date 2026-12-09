@@ -166,3 +166,12 @@ def test_real_cline_against_fake_model(world, monkeypatch):
     assert len(reqs) == 3 and {r["model"] for r in reqs} == {"fix-n2"} and reqs[0]["auth"] == "Bearer sk-falsa"
     sent = json.dumps([r["messages"] for r in reqs])
     assert "[ERROR] cannot find symbol" in sent and "ghp-falso" not in sent  # D3: o token do pod não chega ao modelo
+
+
+def test_binary_diff_is_checked_without_crashing():
+    # `git diff --binary` separa os blocos de um arquivo binário com linha vazia: o check segue e só recusa pelas regras
+    binary = "diff --git a/src/main/resources/logo.png b/src/main/resources/logo.png\nnew file mode 100644\nGIT binary patch\nliteral 3\nKcmZ?wbN&1!\n\nliteral 0\nHcmV?d00001\n\n"
+    n2.check(binary)
+    with pytest.raises(n2.Fail) as e:
+        n2.check(binary + "diff --git a/pom.xml b/pom.xml\n--- a/pom.xml\n+++ b/pom.xml\n@@ -1 +1 @@\n-<version>1</version>\n+<version>2</version>\n")
+    assert e.value.code == 6
