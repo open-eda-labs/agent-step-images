@@ -25,7 +25,10 @@ a = sys.argv[1:]
 out = pathlib.Path(os.environ["FAKE_OUT"])
 if a[0] == "auth":
     (out / "auth.json").write_text(json.dumps(a))
-    sys.exit(1 if os.environ["FAKE"] == "authfail" else 0)
+    if os.environ["FAKE"] == "authfail":
+        sys.stderr.write("e" * 400 + "FIM")
+        sys.exit(1)
+    sys.exit(0)
 work = pathlib.Path(a[a.index("-c") + 1])
 (out / "task.txt").write_text(a[-1])
 (out / "env.json").write_text(json.dumps(dict(os.environ)))
@@ -102,6 +105,12 @@ def test_red_verify_writes_nothing(world, monkeypatch):
     assert not (world / "out" / "patch.diff").exists()
 
 
+def test_red_verify_logs_only_the_error_lines(world, monkeypatch, capsys):
+    monkeypatch.setattr(n2, "VERIFY", ["sh", "-c", "echo '[ERROR] falhou'; echo '[INFO] ok'; exit 1"])
+    assert adapter(world, "write:src/A.java=ok", monkeypatch) == 4
+    assert capsys.readouterr().err.splitlines()[-1] == "n2: mvn verify vermelho: [ERROR] falhou"
+
+
 @pytest.mark.parametrize("mode", ["write:.github/workflows/ci.yml=ok", "write:Dockerfile=ok", "write:build.sh=ok",
                                   "write:pom.xml=<project>\n  <version>9.9.9</version>\n</project>\n",
                                   "write:src/test/T.java=@Disabled class T { ok }", "delete-test"])
@@ -115,20 +124,67 @@ def test_empty_diff(world, monkeypatch):
     assert adapter(world, "noop", monkeypatch) == 5
 
 
-def test_step_limit_and_timeout_stop_the_harness(world, monkeypatch):
+def test_step_limit_and_timeout_stop_the_harness(world, monkeypatch, capsys):
     monkeypatch.setenv("N2_MAX_STEPS", "3")
     t = time.monotonic()
     assert adapter(world, "loop", monkeypatch) == 3 and time.monotonic() - t < 10
+    assert capsys.readouterr().err.splitlines()[-1] == "n2: limite de 3 passos"
     monkeypatch.setenv("N2_TIMEOUT", "1")
     t = time.monotonic()
     assert adapter(world, "hang", monkeypatch) == 3 and time.monotonic() - t < 10
+    assert capsys.readouterr().err.splitlines()[-1] == "n2: tempo limite de 1 s"
 
 
-def test_usage_env_and_auth_errors(world, monkeypatch):
+class _Proc:
+    def __init__(self, lines):
+        self.stdout, self.killed = lines, False
+
+    def kill(self):
+        self.killed = True
+
+
+def _ev(**event):
+    return json.dumps({"type": "agent_event", "event": event}) + "\n"
+
+
+def test_follow_counts_iterations_keeps_usage_and_logs_only_tools(capsys):
+    usage = {"type": "usage", "totalInputTokens": 7}
+    p = _Proc(["aviso fora do JSON\n", _ev(type="iteration_start"), _ev(type="content_start", contentType="tool", toolName="editor"),
+               _ev(type="content_start", contentType="text"), _ev(**usage), _ev(type="iteration_start"), _ev(type="content_start", contentType="text")])
+    assert n2.follow(p, 2) == (2, None, usage) and not p.killed
+    assert capsys.readouterr().err == "n2: passo 1: editor\n"
+    p = _Proc([_ev(type="iteration_start")] * 3)
+    assert n2.follow(p, 2) == (3, "limite de 2 passos", {}) and p.killed
+
+
+def test_usage_env_and_auth_errors(world, monkeypatch, capsys):
     assert n2.main(["n2-adapter"]) == 2
     assert adapter(world, "authfail", monkeypatch) == 3
+    assert capsys.readouterr().err.splitlines()[-1] == "n2: auth do harness falhou: " + ("e" * 400 + "FIM")[-300:]
     monkeypatch.delenv("MODEL")
     assert adapter(world, "noop", monkeypatch) == 2
+
+
+def test_missing_error_log_or_out_dir_is_a_usage_error(world, monkeypatch):
+    (world / "in" / "error.log").unlink()
+    assert adapter(world, "noop", monkeypatch) == 2
+    (world / "in" / "error.log").write_text("x")
+    (world / "out").rmdir()
+    assert adapter(world, "noop", monkeypatch) == 2
+
+
+def test_git_failure_raises(tmp_path):
+    with pytest.raises(subprocess.CalledProcessError):
+        n2.git(tmp_path, "nao-e-comando")
+
+
+def test_check_allows_editing_tests_and_pom_lines_that_are_not_versions():
+    n2.check("diff --git a/src/test/T.java b/src/test/T.java\n--- a/src/test/T.java\n+++ b/src/test/T.java\n@@ -1 +1 @@\n-class T {}\n+class T { int x; }\n"
+             "diff --git a/pom.xml b/pom.xml\n--- a/pom.xml\n+++ b/pom.xml\n@@ -1 +1 @@\n-  <artifactId>a</artifactId>\n+  <artifactId>b</artifactId>\n"
+             "diff --git a/src/Old.java b/src/Old.java\ndeleted file mode 100644\n")
+    with pytest.raises(n2.Fail) as e:
+        n2.check("diff --git a/src/test/T.java b/src/test/T.java\n--- a/src/test/T.java\n+++ b/src/test/T.java\n@@ -1 +1 @@\n+@Disabled class T {}\n")
+    assert str(e.value) == "diff desliga teste em src/test/T.java: @Disabled class T {}"
 
 
 def test_forbidden_rule_matches_publish():

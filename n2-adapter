@@ -41,7 +41,7 @@ class Fail(Exception):
 
 
 def log(msg):
-    print(f"n2: {msg}", file=sys.stderr, flush=True)
+    print(f"n2: {msg}", file=sys.stderr)  # stderr já é line-buffered (Python 3.9+)
 
 
 def git(work, *args, **kw):
