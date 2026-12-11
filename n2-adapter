@@ -41,7 +41,7 @@ class Fail(Exception):
 
 
 def log(msg):
-    print(f"n2: {msg}", file=sys.stderr, flush=True)
+    print(f"n2: {msg}", file=sys.stderr)  # stderr já é line-buffered (Python 3.9+)
 
 
 def git(work, *args, **kw):
@@ -89,22 +89,11 @@ def harness_run(cfg, work, task, env, timeout, max_steps):
     """Cline headless (`-y --json`). O limite de passos conta `iteration_start` no stream JSON: o Cline 3.0.74 não tem flag para isso."""
     p = subprocess.Popen([os.environ.get("N2_HARNESS", "cline"), "-y", "--json", "-t", str(timeout), "--config", str(cfg), "-c", str(work), task],
                          env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-    steps, why, usage = 0, None, {}
     expired = threading.Event()
     timer = threading.Timer(timeout, lambda: (expired.set(), p.kill()))  # o `-t` do Cline não para um laço sem ferramenta; o relógio daqui para
     timer.start()
     try:
-        for line in p.stdout:
-            ev = json.loads(line).get("event", {}) if line.startswith("{") else {}
-            if ev.get("type") == "iteration_start":
-                steps += 1
-                if steps > max_steps:
-                    why = f"limite de {max_steps} passos"
-                    p.kill()
-            elif ev.get("type") == "usage":
-                usage = ev
-            elif ev.get("type") == "content_start" and ev.get("contentType") == "tool":
-                log(f"passo {steps}: {ev.get('toolName')}")
+        steps, why, usage = follow(p, max_steps)
         p.wait()
     finally:
         timer.cancel()
@@ -112,6 +101,23 @@ def harness_run(cfg, work, task, env, timeout, max_steps):
     if why or expired.is_set():
         raise Fail(3, why or f"tempo limite de {timeout} s")
     # O código de saída do Cline não decide nada (sai 0 até quando desiste): quem decide é o verify abaixo.
+
+
+def follow(p, max_steps):
+    """Lê o stream JSON do harness até ele sair: (passos, motivo da parada ou None, uso de tokens). Passou de `max_steps`, mata o processo."""
+    steps, why, usage = 0, None, {}
+    for line in p.stdout:
+        ev = json.loads(line).get("event", {}) if line.startswith("{") else {}
+        if ev.get("type") == "iteration_start":
+            steps += 1
+            if steps > max_steps:
+                why = f"limite de {max_steps} passos"
+                p.kill()
+        elif ev.get("type") == "usage":
+            usage = ev
+        elif ev.get("type") == "content_start" and ev.get("contentType") == "tool":
+            log(f"passo {steps}: {ev.get('toolName')}")
+    return steps, why, usage
 
 
 def check(diff):
@@ -122,21 +128,43 @@ def check(diff):
             if any(FORBIDDEN.match(f) for f in m.groups()):
                 raise Fail(6, f"diff toca {m[2]}")
             path = m[2]
-        elif line.startswith("deleted file") and "src/test/" in path:
-            raise Fail(6, f"diff apaga teste {path}")
-        elif line[:1] in "+-" and not line.startswith(("+++", "---")):
-            if path.endswith("pom.xml") and VERSION_LINE.search(line):
-                raise Fail(6, f"diff muda versão em {path}: {line.strip()}")
-            if line[0] == "+" and TEST_OFF.search(line):
-                raise Fail(6, f"diff desliga teste em {path}: {line[1:].strip()}")
+        else:
+            check_line(path, line)
 
 
-def run(in_dir, out_dir):
+def check_line(path, line):
+    if line.startswith("deleted file") and "src/test/" in path:
+        raise Fail(6, f"diff apaga teste {path}")
+    if line[:1] not in ("+", "-") or line.startswith(("+++", "---")):  # linha vazia (diff binário) ou cabeçalho: nada a conferir
+        return
+    if path.endswith("pom.xml") and VERSION_LINE.search(line):
+        raise Fail(6, f"diff muda versão em {path}: {line.strip()}")
+    if line[0] == "+" and TEST_OFF.search(line):
+        raise Fail(6, f"diff desliga teste em {path}: {line[1:].strip()}")
+
+
+def inputs(in_dir, out_dir):
+    """Uso e ambiente (código 2): as três variáveis do gateway, <in>/repo, <in>/error.log e <out> existente."""
     for v in ("OPENAI_BASE_URL", "MODEL", "OPENAI_API_KEY"):
         if not os.environ.get(v):
             raise Fail(2, f"{v} ausente")
     if not (in_dir / "repo").is_dir() or not (in_dir / "error.log").is_file() or not out_dir.is_dir():
         raise Fail(2, "esperado <in>/repo, <in>/error.log e <out> existente")
+
+
+def verify(work, env):
+    """`mvn verify` limpo na cópia de trabalho (código 4 se vermelho ou estourar o tempo): nada do que o agente compilou conta."""
+    shutil.rmtree(work / "target", ignore_errors=True)
+    try:
+        v = subprocess.run(VERIFY, cwd=work, env=env, capture_output=True, text=True, timeout=VERIFY_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise Fail(4, "mvn verify estourou o tempo")
+    if v.returncode:
+        raise Fail(4, "mvn verify vermelho: " + " | ".join(l for l in v.stdout.splitlines() if "[ERROR]" in l)[:300])
+
+
+def run(in_dir, out_dir):
+    inputs(in_dir, out_dir)
     env = agent_env()
     with tempfile.TemporaryDirectory(prefix="n2-") as s:
         scratch = pathlib.Path(s)
@@ -149,13 +177,7 @@ def run(in_dir, out_dir):
         if not diff.strip():
             raise Fail(5, "o agente não mudou nada")
         check(diff)
-        shutil.rmtree(work / "target", ignore_errors=True)  # verify limpo: nada do que o agente compilou conta
-        try:
-            v = subprocess.run(VERIFY, cwd=work, env=env, capture_output=True, text=True, timeout=VERIFY_TIMEOUT)
-        except subprocess.TimeoutExpired:
-            raise Fail(4, "mvn verify estourou o tempo")
-        if v.returncode:
-            raise Fail(4, "mvn verify vermelho: " + " | ".join(l for l in v.stdout.splitlines() if "[ERROR]" in l)[:300])
+        verify(work, env)
         (out_dir / "patch.diff").write_text(diff)
         log(f"patch.diff gravado ({len(diff.splitlines())} linhas)")
 
